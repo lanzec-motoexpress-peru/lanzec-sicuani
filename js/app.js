@@ -215,6 +215,33 @@
     }));
   }
 
+  /* ---------- estrellas, distancia y conteos (v7) ---------- */
+  function starsTxt(n) { var o = ''; for (var i = 1; i <= 5; i++) o += i <= n ? '★' : '☆'; return '<span class="stars">' + o + '</span>'; }
+  function haversineKm(a1, o1, a2, o2) {
+    var R = 6371, rad = Math.PI / 180, dA = (a2 - a1) * rad, dO = (o2 - o1) * rad;
+    var x = Math.sin(dA / 2) * Math.sin(dA / 2) + Math.cos(a1 * rad) * Math.cos(a2 * rad) * Math.sin(dO / 2) * Math.sin(dO / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
+  }
+  function kmTxt(km) { return km < 1 ? Math.round(km * 1000) + ' m' : km.toFixed(1) + ' km'; }
+  function etaMinutes(km) { return Math.max(1, Math.round(km / 25 * 60)); }
+  async function countServices(col, uid, status) {
+    try {
+      var q = sb.from('services').select('id', { count: 'exact', head: true }).eq(col, uid);
+      if (status) q = q.eq('status', status);
+      var r = await q;
+      return r.error ? 0 : (r.count || 0);
+    } catch (e) { return 0; }
+  }
+  async function loadCounts(col, uid) {
+    var a = await Promise.all([countServices(col, uid), countServices(col, uid, 'completed'), countServices(col, uid, 'cancelled')]);
+    return { all: a[0], done: a[1], canc: a[2] };
+  }
+  function histBar(f, c) {
+    var b = function (k, label, n) { return '<button type="button" class="hf' + (f === k ? ' on' : '') + '" data-hf="' + k + '">' + label + ' ' + n + '</button>'; };
+    return '<div class="histbar">' + b('all', 'Todos', c.all) + b('done', 'Completados', c.done) + b('canc', 'Cancelados', c.canc) + '</div>';
+  }
+  function histSummary(c) { return 'Total: ' + c.all + ' · Completados: ' + c.done + ' · Cancelados: ' + c.canc; }
+
   var ACTIONS = {
     'accept-offer': function (b) { return rpc('accept_offer', { p_offer: b.dataset.offer }); },
     'cancel': function (b) { return rpc('update_service_status', { p_id: b.dataset.id, p_status: 'cancelled' }); },
@@ -226,7 +253,8 @@
     },
     'withdraw-offer': function (b) { return rpc('withdraw_offer', { p_service: b.dataset.id }); },
     'start': function (b) { return rpc('update_service_status', { p_id: b.dataset.id, p_status: 'in_progress' }); },
-    'finish': function (b) { return rpc('update_service_status', { p_id: b.dataset.id, p_status: 'completed' }); }
+    'finish': function (b) { return rpc('update_service_status', { p_id: b.dataset.id, p_status: 'completed' }); },
+    'rate': function (b) { return rpc('rate_service', { p_service: b.dataset.id, p_stars: parseInt(b.dataset.stars, 10) }); }
   };
   var CONFIRM = {
     cancel: '¿Cancelar este servicio?', finish: '¿Marcar el servicio como finalizado?',
@@ -249,6 +277,18 @@
         notice(friendly(err), true);
       } finally { b.disabled = false; }
     });
+  }
+
+  /* ---------- tiempo real (Supabase Realtime) ---------- */
+  function live(tables, cb) {
+    try {
+      var t, ch = sb.channel('live-' + Math.random().toString(36).slice(2));
+      tables.forEach(function (tb) {
+        ch.on('postgres_changes', { event: '*', schema: 'public', table: tb }, function () { clearTimeout(t); t = setTimeout(cb, 400); });
+      });
+      ch.subscribe();
+      return ch;
+    } catch (e) { console.warn('realtime', e); return null; }
   }
 
   function poll(fn, ms) {
@@ -320,7 +360,8 @@
           meta.service_types = d.getAll('service_types');
           if (!meta.service_types.length) throw new Error('Selecciona Mototaxi, Delivery o ambos.');
           file = f.profile_photo && f.profile_photo.files[0] ? f.profile_photo.files[0] : null;
-          if (file) checkPhoto(file);
+          if (!file) throw new Error('Sube la foto de tu moto.');
+          checkPhoto(file);
         }
         var r = await sb.auth.signUp({ email: v('email').toLowerCase(), password: pw, options: { data: meta } });
         if (r.error) throw r.error;
@@ -407,12 +448,15 @@
     var f = $('#requestForm');
     if (blocked) { notice(blocked, true); f.style.display = 'none'; return; }
 
+    var gps = null;
+    $('#origin').addEventListener('input', function () { gps = null; });
     $('#locate').addEventListener('click', function () {
       var b = $('#locate');
       if (!navigator.geolocation) return notice('Tu navegador no permite obtener la ubicación.', true);
       b.disabled = true;
       navigator.geolocation.getCurrentPosition(function (pos) {
         $('#origin').value = 'Ubicación GPS: ' + pos.coords.latitude.toFixed(6) + ', ' + pos.coords.longitude.toFixed(6);
+        gps = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         b.disabled = false;
         notice('Ubicación agregada. Puedes añadir una referencia para ayudar al piloto.');
       }, function () {
@@ -443,14 +487,25 @@
           '</strong><button class="btn small" data-act="accept-offer" data-offer="' + o.offer_id + '" data-id="' + o.service_id + '">Aceptar</button></div></div>';
       }).join('') + '</div>';
     }
+    var ratedMap = {}, histF = 'all', histC = { all: 0, done: 0, canc: 0 };
     function card(s, offers) {
       var c = contacts.get(s.id), actions = '';
       if (['requested', 'accepted'].indexOf(s.status) >= 0)
         actions = '<button class="btn danger small" data-act="cancel" data-id="' + s.id + '">Cancelar</button>';
+      var etaHtml = s.status === 'accepted' && s.eta_min != null
+        ? '<p class="eta">El piloto llega en <b>≈ ' + s.eta_min + ' min</b></p>' : '';
+      var rateHtml = '';
+      if (s.status === 'completed' && s.transporter_id) {
+        var st0 = ratedMap[s.id];
+        rateHtml = st0 ? '<p class="rate">Tu calificación: ' + starsTxt(st0) + '</p>'
+          : '<p class="rate">Califica el servicio: ' + [1, 2, 3, 4, 5].map(function (n) {
+            return '<button type="button" class="rate-btn" data-act="rate" data-id="' + s.id + '" data-stars="' + n + '" aria-label="' + n + ' estrellas">☆</button>';
+          }).join('') + '</p>';
+      }
       return '<div class="service-card"><div class="row"><span class="pill">' + TYPE[s.service_type] + '</span><span class="pill">' + ST[s.status] + '</span></div>' +
         '<p><b>' + place(s.origin) + '</b>' + (s.origin_reference ? ' <span class="muted">(' + esc(s.origin_reference) + ')</span>' : '') +
         '<br>→ ' + esc(s.destination) + '</p>' +
-        '<p>⏰ Para: <b>' + whenText(s) + '</b></p>' +
+        '<p>⏰ Para: <b>' + whenText(s) + '</b></p>' + etaHtml + rateHtml +
         '<p>' + (s.status === 'requested' ? 'Tu precio propuesto' : 'Precio acordado') + ': <b>' + money(s.final_price || s.proposed_price) + '</b> · Pago: ' + esc(s.payment_method) + '</p>' +
         (s.note ? '<p class="muted">' + esc(s.note) + '</p>' : '') +
         (s.status === 'requested' ? offersHtml(offers) : '') +
@@ -472,13 +527,33 @@
       if (pending && !pn && sbtn) {
         sbtn.insertAdjacentHTML('beforebegin', '<p id="pendingNote" class="note">Ya tienes una solicitud en espera. Podrás pedir otro servicio cuando un piloto la acepte o la canceles.</p>');
       } else if (!pending && pn) pn.remove();
-      var sig = JSON.stringify(r.data.map(function (s) { return [s.id, s.status, s.final_price]; })) +
-        JSON.stringify((of.data || []).map(function (o) { return [o.offer_id, o.price]; })) + contacts.size;
+      try {
+        var rr = await sb.from('ratings').select('service_id,stars').eq('client_id', g.user.id);
+        if (!rr.error) { ratedMap = {}; (rr.data || []).forEach(function (x) { ratedMap[x.service_id] = x.stars; }); }
+      } catch (e) { }
+      var sig = JSON.stringify(r.data.map(function (s) { return [s.id, s.status, s.final_price, s.eta_min]; })) +
+        JSON.stringify((of.data || []).map(function (o) { return [o.offer_id, o.price]; })) + contacts.size +
+        JSON.stringify(ratedMap) + histF;
       if (sig === lastSig && !force) return;
       lastSig = sig;
-      box.innerHTML = r.data.length ? r.data.map(function (s) { return card(s, byS[s.id] || []); }).join('') : '<div class="empty">Aún no has solicitado servicios.</div>';
+      histC = await loadCounts('client_id', g.user.id);
+      var isAct = function (s) { return ['requested', 'countered', 'accepted', 'in_progress'].indexOf(s.status) >= 0; };
+      var act = r.data.filter(isAct), hist = r.data.filter(function (s) { return !isAct(s); });
+      var ab = $('#activeBox'), ac = $('#activeServices');
+      if (ab && ac) { ab.style.display = act.length ? '' : 'none'; ac.innerHTML = act.map(function (s) { return card(s, byS[s.id] || []); }).join(''); }
+      var shown = histF === 'done' ? hist.filter(function (s) { return s.status === 'completed'; })
+        : histF === 'canc' ? hist.filter(function (s) { return s.status === 'cancelled'; }) : hist;
+      box.innerHTML = histBar(histF, histC) +
+        (shown.length ? shown.map(function (s) { return card(s, byS[s.id] || []); }).join('') : '<div class="empty">' + (hist.length ? 'No hay servicios en esta lista.' : 'Aún no tienes servicios anteriores.') + '</div>');
+      var hs = $('#histSummary'); if (hs) hs.textContent = histSummary(histC);
     }, 8000);
     bindActions(box, function () { lastSig = ''; return refresh(true); });
+    if ($('#activeServices')) bindActions($('#activeServices'), function () { lastSig = ''; return refresh(true); });
+    box.addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-hf]');
+      if (b) { histF = b.dataset.hf; lastSig = ''; refresh(true); }
+    });
+    live(['services'], function () { refresh(); });
 
     f.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -497,13 +572,17 @@
           destination: String(d.get('destination')).trim(), payment_method: d.get('payment_method'),
           note: String(d.get('note') || '').trim() || null, proposed_price: price, needed_at: needed
         };
-        var r = await sb.from('services').insert(row);
+        var rowGps = Object.assign({}, row);
+        if (gps) { rowGps.origin_lat = gps.lat; rowGps.origin_lng = gps.lng; }
+        var r = await sb.from('services').insert(rowGps);
+        if (r.error && gps && /origin_lat|origin_lng|column/i.test(r.error.message)) r = await sb.from('services').insert(row);
         if (r.error) {
           if (/row-level security/i.test(r.error.message))
             throw new Error('No se pudo enviar: ya tienes otra solicitud en espera (acéptala o cancélala primero).');
           throw r.error;
         }
         notice('Solicitud enviada. Espera la respuesta de un piloto.');
+        gps = null;
         f.reset();
         syncWhen();
         lastSig = '';
@@ -518,59 +597,20 @@
     var uid = g.user.id;
     adaptNav(g.profile);
     if (window.LanzecPush) window.LanzecPush.init(sb, notice);
-    $('#welcome').textContent = 'Hola, ' + g.profile.full_name.split(' ')[0];
+    $('#welcome').textContent = g.profile.full_name;
     var blocked = statusBlock(g.profile);
     var hasSub = await countdown(uid);
     var box = $('#requests');
 
-    // Disponibilidad del piloto: usa una tabla nueva, sin alterar las tablas existentes.
-    var availability = { manual_available: false, manual_override: false, schedule_date: null, schedule_start: null, schedule_end: null };
-    var availabilityReady = false;
-    var limaDay = function () { return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Lima', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); };
-    function scheduledNow() {
-      if (availability.manual_override) return !!availability.manual_available;
-      if (availability.schedule_date !== limaDay() || !availability.schedule_start || !availability.schedule_end) return !!availability.manual_available;
-      var hm = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
-      return hm >= availability.schedule_start && hm < availability.schedule_end;
-    }
-    function paintAvailability() {
-      var on = scheduledNow(), state = $('#availabilityState');
-      if (state) { state.textContent = on ? 'Estado actual: DISPONIBLE' : 'Estado actual: NO DISPONIBLE'; state.style.color = on ? '#55dc8b' : '#ff8290'; }
-      var a = $('#setAvailable'), n = $('#setUnavailable'); if (a) a.setAttribute('aria-pressed', String(on)); if (n) n.setAttribute('aria-pressed', String(!on));
-      var si = $('#scheduleInfo'); if (si) si.textContent = availability.schedule_date === limaDay() && availability.schedule_start ? 'Horario de hoy: ' + availability.schedule_start + ' a ' + availability.schedule_end : 'Sin horario programado para hoy.';
-    }
-    async function saveAvailability(patch) {
-      var next = Object.assign({}, availability, patch, { user_id: uid, updated_at: new Date().toISOString() });
-      var wr = await sb.from('transporter_availability').upsert(next, { onConflict: 'user_id' });
-      if (wr.error) throw new Error('No se pudo guardar disponibilidad. Ejecuta primero el archivo 05_disponibilidad_pilotos.sql en Supabase. ' + wr.error.message);
-      availability = next; availabilityReady = true; paintAvailability(); lastSig = ''; await refresh(true);
-    }
-    try {
-      var av = await sb.from('transporter_availability').select('*').eq('user_id', uid).maybeSingle();
-      if (av.error) throw av.error;
-      if (av.data) availability = av.data;
-      else {
-        var initAv = await sb.from('transporter_availability').insert({ user_id: uid, manual_available: false, manual_override: false }).select().single();
-        if (initAv.error) throw initAv.error; availability = initAv.data;
-      }
-      availabilityReady = true;
-      var si = $('#scheduleStart'), ei = $('#scheduleEnd'); if (availability.schedule_date === limaDay()) { if (si) si.value = availability.schedule_start || ''; if (ei) ei.value = availability.schedule_end || ''; }
-      paintAvailability();
-    } catch (avErr) { notice('Falta aplicar la actualización de disponibilidad en Supabase. Los demás módulos siguen sin cambios.', true); console.warn(avErr); }
-    $('#setAvailable').addEventListener('click', function () { saveAvailability({ manual_available: true, manual_override: true }).catch(function(e){notice(friendly(e),true);}); });
-    $('#setUnavailable').addEventListener('click', function () { saveAvailability({ manual_available: false, manual_override: true }).catch(function(e){notice(friendly(e),true);}); });
-    $('#todaySchedule').addEventListener('submit', function(e) { e.preventDefault(); var st=$('#scheduleStart').value, en=$('#scheduleEnd').value; if(!st||!en||st>=en){notice('La hora final debe ser posterior a la hora inicial.',true);return;} saveAvailability({ schedule_date:limaDay(), schedule_start:st, schedule_end:en, manual_override:false, manual_available:false }).then(function(){notice('Horario de hoy guardado.');}).catch(function(err){notice(friendly(err),true);}); });
-    $('#clearSchedule').addEventListener('click', function(){ saveAvailability({schedule_date:null,schedule_start:null,schedule_end:null,manual_override:true,manual_available:false}).then(function(){notice('Horario eliminado.');}).catch(function(err){notice(friendly(err),true);}); });
-    setInterval(function(){ if(availabilityReady) paintAvailability(); }, 15000);
-
     var tp = await sb.from('transporter_profiles').select('*').eq('user_id', uid).maybeSingle();
     var t = tp.data;
+    if (t && $('#motoLine')) $('#motoLine').textContent = [t.motorcycle, t.plate, t.motorcycle_color].filter(Boolean).join(' · ');
     enablePhotoZoom();
     var avatar = null;
     function setAvatar(path) {
       var url = photoUrl(path);
       if (!avatar) {
-        $('#welcome').insertAdjacentHTML('beforebegin', '<img class="avatar" id="myAvatar" alt="Tu foto" title="Toca para ver tu foto" style="width:100px;height:100px;object-fit:cover;cursor:zoom-in">');
+        ($('#avatarSlot') || $('#welcome').parentNode).insertAdjacentHTML($('#avatarSlot') ? 'beforeend' : 'afterbegin', '<img class="avatar" id="myAvatar" alt="Tu foto" title="Toca para ver tu foto" style="width:64px;height:64px;object-fit:cover;cursor:zoom-in">');
         avatar = $('#myAvatar');
       }
       avatar.src = url;
@@ -579,15 +619,16 @@
     }
     if (t && t.photo_path) setAvatar(t.photo_path);
     if (t) {
-      var pc = document.createElement('section');
-      pc.className = 'card';
-      pc.innerHTML = '<h2>' + (t.photo_path ? 'Cambiar foto de perfil' : 'Foto de perfil') + '</h2>' +
+      var pc = document.createElement('details');
+      pc.className = 'card fotobar';
+      pc.innerHTML = '<summary>' + (t.photo_path ? 'Cambiar foto de perfil' : 'Foto de perfil') + '</summary><div class="inner">' +
         '<p class="muted">' + (t.photo_path ? 'Elige una foto nueva: verás cómo queda antes de guardarla. ' : 'Sube tu foto para que los clientes te reconozcan. ') + 'JPG, PNG o WEBP, máx. 5 MB.</p>' +
         '<form><div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">' +
         '<img id="photoPrev" alt="Vista previa" hidden style="width:96px;height:96px;border-radius:50%;object-fit:cover;border:2px solid var(--cyan)">' +
         '<input type="file" accept="image/jpeg,image/png,image/webp" required style="flex:1 1 220px"></div>' +
-        '<button class="btn" type="submit">Guardar foto</button></form>';
-      $('main').insertBefore(pc, $('main section.card'));
+        '<button class="btn" type="submit">Guardar foto</button></form></div>';
+      var rl = $('main > a.btn.ghost[href="reclamos.html"]');
+      $('main').insertBefore(pc, rl);
       var pf = $('form', pc), pin = $('input', pf), prev = $('#photoPrev', pc), prevUrl = null;
       function clearPrev() {
         if (prevUrl) { URL.revokeObjectURL(prevUrl); prevUrl = null; }
@@ -610,14 +651,124 @@
           setAvatar(path);
           pin.value = '';
           clearPrev();
-          $('h2', pc).textContent = 'Cambiar foto de perfil';
+          $('summary', pc).textContent = 'Cambiar foto de perfil';
           notice('Foto actualizada correctamente.');
         });
       });
     }
 
-    if (blocked) { notice(blocked, true); box.innerHTML = '<div class="empty">' + esc(blocked) + '</div>'; return; }
+    if (blocked) { var ac0 = $('#availCard'); if (ac0) ac0.style.display = 'none'; var lc0 = $('#locCard'); if (lc0) lc0.style.display = 'none'; notice(blocked, true); box.innerHTML = '<div class="empty">' + esc(blocked) + '</div>'; return; }
     if (!hasSub) notice('Tu suscripción no está activa. Renueva para recibir nuevas solicitudes.', true);
+
+    /* ---------- ubicación del piloto (solo con el panel abierto) ---------- */
+    var loc = null, locT = 0, locState = 'off', etaSent = {}, ratedMap = {}, histF = 'all', histC = { all: 0, done: 0, canc: 0 }, ratingT = 0;
+    function renderLoc() {
+      var el = $('#locCard'); if (!el) return;
+      if (locState === 'on') el.innerHTML = '<span><b>Mi ubicación</b> <span class="av-on">activa</span></span>';
+      else if (locState === 'blocked') el.innerHTML = '<span><b>Mi ubicación</b> <small class="muted">bloqueada. Actívala en los permisos del sitio (candado junto a la dirección) y recarga la página.</small></span>';
+      else el.innerHTML = '<span><b>Mi ubicación</b></span><button class="btn small" id="btnLoc" type="button">Activar mi ubicación</button>';
+      var b = $('#btnLoc'); if (b) b.addEventListener('click', function () { b.disabled = true; readLoc(function () { if (b) b.disabled = false; }); });
+    }
+    function readLoc(cb) {
+      if (!navigator.geolocation) return;
+      navigator.geolocation.getCurrentPosition(function (p) {
+        loc = { lat: p.coords.latitude, lng: p.coords.longitude }; locT = Date.now(); locState = 'on'; renderLoc();
+        if (cb) cb(true);
+      }, function (e) {
+        if (e && e.code === 1) { locState = 'blocked'; loc = null; renderLoc(); }
+        else if (locState === 'off') notice('No se pudo obtener tu ubicación. Intenta de nuevo.', true);
+        if (cb) cb(false);
+      }, { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 });
+    }
+    async function initLoc() {
+      var el = $('#locCard');
+      if (!navigator.geolocation) { if (el) el.style.display = 'none'; return; }
+      try {
+        var pm = navigator.permissions && await navigator.permissions.query({ name: 'geolocation' });
+        if (pm) {
+          if (pm.state === 'granted') { locState = 'on'; renderLoc(); readLoc(function () { lastSig = ''; refresh(); }); return; }
+          if (pm.state === 'denied') { locState = 'blocked'; renderLoc(); return; }
+        }
+      } catch (e) { }
+      locState = 'off'; renderLoc();
+    }
+    async function loadRating() {
+      ratingT = Date.now();
+      var rl = $('#ratingLine'); if (!rl) return;
+      try {
+        var r = await sb.rpc('pilot_ratings', { p_ids: [uid] });
+        if (r.error) throw r.error;
+        var x = (r.data || [])[0];
+        rl.innerHTML = x ? starsTxt(Math.round(Number(x.avg_stars))) + ' ' + Number(x.avg_stars).toFixed(1) + ' (' + x.total + ' calificaciones)' : 'Sin calificaciones aún';
+      } catch (e) { rl.textContent = ''; }
+    }
+    loadRating();
+
+    /* ---------- disponibilidad del piloto ---------- */
+    var amAvail = true, schedT = null, availTimer = null;
+    var hm = function (d) { return new Date(d).toLocaleTimeString('en-US', { timeZone: 'America/Lima', hour: 'numeric', minute: '2-digit', hour12: true }); };
+    function renderAvail() {
+      var st = $('#availStatus'), info = $('#schedInfo'), b1 = $('#btnAvail'), b2 = $('#btnUnavail');
+      if (!st) return;
+      st.innerHTML = amAvail
+        ? '<b style="color:#35d58a">Disponible</b>'
+        : '<b style="color:#ff6577">No disponible</b>';
+      var s = schedT && schedT.sched_start && schedT.sched_end && new Date(schedT.sched_end) > Date.now() ? schedT : null;
+      info.textContent = s ? 'Horario: ' + hm(s.sched_start) + ' a ' + hm(s.sched_end) : '';
+      var cb = $('#btnClearSched'); if (cb) cb.style.display = s ? '' : 'none';
+      b1.style.opacity = amAvail ? '1' : '.55'; b2.style.opacity = amAvail ? '.55' : '1';
+      b1.style.outline = amAvail ? '2px solid #fff' : 'none'; b2.style.outline = amAvail ? 'none' : '2px solid #fff';
+    }
+    function scheduleBoundary() {
+      clearTimeout(availTimer);
+      if (!schedT) return;
+      var now = Date.now();
+      var next = [schedT.sched_start, schedT.sched_end].map(function (x) { return x ? new Date(x).getTime() : 0; })
+        .filter(function (t) { return t > now; }).sort(function (a, b) { return a - b; })[0];
+      if (next && next - now < 2e9) availTimer = setTimeout(function () { lastSig = ''; refresh(true); }, next - now + 1500);
+    }
+    async function loadAvail() {
+      try {
+        var r = await sb.rpc('my_available');
+        if (r.error) throw r.error;
+        amAvail = !!r.data;
+        var tr = await sb.from('transporter_profiles').select('available,sched_start,sched_end').eq('user_id', uid).maybeSingle();
+        if (!tr.error) schedT = tr.data;
+        renderAvail();
+        scheduleBoundary();
+      } catch (e) { console.warn('disponibilidad', e); }
+    }
+    async function setAvail(v) {
+      try {
+        await rpc('set_my_available', { p_available: v });
+        notice(v ? 'Ahora estás disponible.' : 'Ahora estás no disponible.');
+        lastSig = ''; await refresh(true);
+      } catch (e) { notice(friendly(e), true); }
+    }
+    if ($('#availCard')) {
+      $('#btnAvail').addEventListener('click', function () { setAvail(true); });
+      $('#btnUnavail').addEventListener('click', function () { setAvail(false); });
+      var sf = $('#schedForm');
+      sf.addEventListener('submit', function (e) {
+        e.preventDefault();
+        withBusy(sf, async function () {
+          var d = new FormData(sf), f1 = d.get('from'), t1 = d.get('to');
+          var l = new Date(Date.now() - 5 * 36e5);
+          var ymd = l.getUTCFullYear() + '-' + pad(l.getUTCMonth() + 1) + '-' + pad(l.getUTCDate());
+          var a = new Date(ymd + 'T' + f1 + ':00-05:00'), b = new Date(ymd + 'T' + t1 + ':00-05:00');
+          if (isNaN(a) || isNaN(b)) throw new Error('Elige la hora de inicio y la de fin.');
+          if (b <= a) throw new Error('La hora final debe ser mayor que la inicial.');
+          if (b <= Date.now()) throw new Error('La hora final ya pasó. Elige una posterior a la hora actual.');
+          await rpc('set_my_schedule', { p_from: a.toISOString(), p_to: b.toISOString() });
+          notice('Horario de hoy guardado.');
+          lastSig = ''; await refresh(true);
+        });
+      });
+      $('#btnClearSched').addEventListener('click', async function () {
+        try { await rpc('clear_my_schedule'); notice('Horario quitado.'); lastSig = ''; await refresh(true); }
+        catch (e) { notice(friendly(e), true); }
+      });
+    }
 
     function availCard(s, mo) {
       var has = mo && mo.status === 'pending';
@@ -625,6 +776,7 @@
         '<p><b>' + place(s.origin) + '</b>' + (s.origin_reference ? ' <span class="muted">(' + esc(s.origin_reference) + ')</span>' : '') +
         '<br>→ ' + esc(s.destination) + '</p>' +
         '<p>⏰ Para: <b>' + whenText(s) + '</b></p>' +
+        '<p class="muted">' + (loc && s.origin_lat != null ? 'A <b>' + kmTxt(haversineKm(loc.lat, loc.lng, s.origin_lat, s.origin_lng)) + '</b> de ti' : 'Distancia no disponible') + '</p>' +
         '<p class="muted">Cliente: ' + esc(s.client_name || '—') + ' · Pago: ' + esc(s.payment_method) + '</p>' +
         (s.note ? '<p class="muted">' + esc(s.note) + '</p>' : '') +
         (has ? '<p>Tu oferta: <b>' + money(mo.price) + '</b> · esperando que el cliente elija.</p>' : '') +
@@ -645,6 +797,7 @@
         '<p><b>' + place(s.origin) + '</b>' + (s.origin_reference ? ' <span class="muted">(' + esc(s.origin_reference) + ')</span>' : '') +
         '<br>→ ' + esc(s.destination) + '</p>' +
         '<p>⏰ Para: <b>' + whenText(s) + '</b></p>' +
+        (s.status === 'completed' ? '<p class="rate">' + (ratedMap[s.id] ? 'Calificación: ' + starsTxt(ratedMap[s.id]) : '<span class="muted">Sin calificar</span>') + '</p>' : '') +
         '<p>Precio: <b>' + money(s.final_price || s.proposed_price) + '</b> · Pago: ' + esc(s.payment_method) + '</p>' +
         (s.note ? '<p class="muted">' + esc(s.note) + '</p>' : '') +
         (c ? '<div class="details"><small class="muted">Cliente</small>' + contactHtml(c) + '</div>' : '') +
@@ -653,6 +806,7 @@
 
     var lastSig = '';
     var refresh = poll(async function (force) {
+      await loadAvail();
       var r = await sb.from('services').select('*').order('created_at', { ascending: false }).limit(100);
       if (r.error) throw r.error;
       var ro = await sb.from('offers').select('*').eq('transporter_id', uid);
@@ -662,22 +816,46 @@
       var offerBy = {};
       ro.data.forEach(function (o) { offerBy[o.service_id] = o; });
       var mine = r.data.filter(function (s) { return s.transporter_id === uid; });
-      var avail = scheduledNow() ? r.data.filter(function (s) { return s.status === 'requested'; }) : [];
+      var avail = r.data.filter(function (s) { return s.status === 'requested'; });
       await loadContacts(mine);
-      var sig = JSON.stringify(r.data.map(function (s) { return [s.id, s.status, s.transporter_id]; })) +
-        JSON.stringify(ro.data.map(function (o) { return [o.service_id, o.price, o.status]; })) + contacts.size;
+      if (loc) mine.forEach(function (s) {
+        if ((s.status === 'accepted' || s.status === 'in_progress') && s.eta_min == null && s.origin_lat != null && !etaSent[s.id]) {
+          etaSent[s.id] = 1;
+          var km = haversineKm(loc.lat, loc.lng, s.origin_lat, s.origin_lng);
+          sb.rpc('set_service_eta', { p_service: s.id, p_km: Math.round(km * 100) / 100, p_min: etaMinutes(km) }).then(function () { }, function () { });
+        }
+      });
+      if (locState === 'on' && Date.now() - locT > 60000) readLoc(function (ok) { if (ok) refresh(); });
+      if (Date.now() - ratingT > 60000) { ratingT = Date.now(); loadRating(); }
+      try {
+        var rr = await sb.from('ratings').select('service_id,stars').eq('transporter_id', uid);
+        if (!rr.error) { ratedMap = {}; (rr.data || []).forEach(function (x) { ratedMap[x.service_id] = x.stars; }); }
+      } catch (e) { }
+      var sig = JSON.stringify(r.data.map(function (s) { return [s.id, s.status, s.transporter_id, s.eta_min]; })) +
+        JSON.stringify(ro.data.map(function (o) { return [o.service_id, o.price, o.status]; })) + contacts.size + (amAvail ? 'A' : 'N') +
+        JSON.stringify(ratedMap) + histF + (loc ? Math.round(loc.lat * 200) + ',' + Math.round(loc.lng * 200) : '-');
       if (sig === lastSig && !force) return;
       lastSig = sig;
+      histC = await loadCounts('transporter_id', uid);
+      var mineShown = histF === 'done' ? mine.filter(function (s) { return s.status === 'completed'; })
+        : histF === 'canc' ? mine.filter(function (s) { return s.status === 'cancelled'; }) : mine;
       box.innerHTML =
         '<h3>Disponibles (' + avail.length + ')</h3>' +
         (avail.length ? avail.map(function (s) { return availCard(s, offerBy[s.id]); }).join('') : '<div class="empty">' +
-          (!scheduledNow() ? 'Estás no disponible. Activa tu disponibilidad para recibir solicitudes.' : hasSub ? 'No hay solicitudes compatibles por ahora. Se actualiza automáticamente.' :
-            'Activa tu suscripción para ver solicitudes. <a href="suscripcion.html?role=transporter">Suscripciones</a>') + '</div>') +
-        '<h3 class="section-title">Mis servicios</h3>' +
-        (mine.length ? mine.map(mineCard).join('') : '<div class="empty">Aún no has tomado servicios.</div>');
+          (!hasSub ? 'Activa tu suscripción para ver solicitudes. <a href="suscripcion.html?role=transporter">Suscripciones</a>' :
+            !amAvail ? 'Estás no disponible. Pulsa «Disponible» para ver y recibir solicitudes.' :
+            'No hay solicitudes compatibles por ahora. Se actualiza al instante.') + '</div>') +
+        '<h3 class="section-title">Mis servicios</h3>' + histBar(histF, histC) +
+        (mineShown.length ? mineShown.map(mineCard).join('') : '<div class="empty">' + (mine.length ? 'No hay servicios en esta lista.' : 'Aún no has tomado servicios.') + '</div>') +
+        '<p class="muted" style="text-align:center;font-size:.85rem;margin:8px 0">' + histSummary(histC) + '</p>';
     }, 8000);
     bindActions(box, function () { lastSig = ''; return refresh(true); });
-    try { sb.channel('pilot-live-' + uid).on('postgres_changes', { event: '*', schema: 'public', table: 'services' }, function () { lastSig = ''; refresh(true).catch(function(e){console.warn(e);}); }).subscribe(); } catch (liveErr) { console.warn('Realtime no disponible; se mantiene actualización periódica.', liveErr); }
+    box.addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-hf]');
+      if (b) { histF = b.dataset.hf; lastSig = ''; refresh(true); }
+    });
+    live(['services', 'offers'], function () { refresh(); });
+    initLoc();
   }
 
   async function complaintsPage() {
@@ -742,20 +920,31 @@
         sb.from('profiles').select('*').order('created_at', { ascending: false }).limit(1000),
         sb.from('transporter_profiles').select('*'),
         sb.from('subscriptions').select('*').order('created_at', { ascending: false }).limit(500),
-        sb.from('services').select('*').order('created_at', { ascending: false }).limit(200),
+        sb.from('services').select('*').order('created_at', { ascending: false }).limit(1000),
         sb.from('complaints').select('*').order('created_at', { ascending: false }).limit(200),
         sb.from('audit_log').select('*').order('created_at', { ascending: false }).limit(100),
-        sb.from('offers').select('service_id,status').limit(2000),
-        sb.from('transporter_availability').select('user_id,manual_available,manual_override,schedule_date,schedule_start,schedule_end')
+        sb.from('offers').select('service_id,status').limit(2000)
       ]);
       res.forEach(function (r) { if (r.error) throw r.error; });
       var pr = res[0].data, tp = res[1].data, su = res[2].data, sv = res[3].data, co = res[4].data, au = res[5].data, offs = res[6].data;
-      var availRows = res[7].data || [];
-      var nowLima = new Intl.DateTimeFormat('en-GB', {timeZone:'America/Lima',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date());
-      var todayLima = new Intl.DateTimeFormat('en-CA',{timeZone:'America/Lima',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
-      function isPilotOn(x) { if (x.manual_override) return !!x.manual_available; if (x.schedule_date === todayLima && x.schedule_start && x.schedule_end) return nowLima >= x.schedule_start && nowLima < x.schedule_end; return !!x.manual_available; }
-      var onCount = availRows.filter(isPilotOn).length;
-      var offCountAvailability = Math.max(0, trs.length - onCount);
+      var RT = [];
+      try { var rtr = await sb.from('ratings').select('service_id,transporter_id,stars').limit(5000); if (!rtr.error) RT = rtr.data || []; } catch (e) { }
+      var ratingOf = {}, svRating = {};
+      RT.forEach(function (x) {
+        var o = ratingOf[x.transporter_id] || (ratingOf[x.transporter_id] = { sum: 0, n: 0 });
+        o.sum += x.stars; o.n++; svRating[x.service_id] = x.stars;
+      });
+      var cDone = {}, cCanc = {};
+      sv.forEach(function (x) {
+        if (!x.transporter_id) return;
+        if (x.status === 'completed') cDone[x.transporter_id] = (cDone[x.transporter_id] || 0) + 1;
+        if (x.status === 'cancelled') cCanc[x.transporter_id] = (cCanc[x.transporter_id] || 0) + 1;
+      });
+      var ratingTxt = function (id) {
+        var o = ratingOf[id];
+        return '<small>' + (o ? starsTxt(Math.round(o.sum / o.n)) + ' ' + (o.sum / o.n).toFixed(1) + ' (' + o.n + ' calificaciones)' : 'Sin calificaciones aún') +
+          ' · Completados ' + (cDone[id] || 0) + ' · Cancelados ' + (cCanc[id] || 0) + '</small>';
+      };
       var offCount = {};
       offs.forEach(function (o) { if (o.status === 'pending') offCount[o.service_id] = (offCount[o.service_id] || 0) + 1; });
       var U = new Map(pr.map(function (p) { return [p.id, p]; }));
@@ -785,17 +974,55 @@
         return s.status === 'active' && s.reviewed_at && new Date(s.reviewed_at).getMonth() === now.getMonth() && new Date(s.reviewed_at).getFullYear() === now.getFullYear();
       }).reduce(function (a, s) { return a + Number(s.amount || 0); }, 0);
 
+      var availNow = null, AV = null;
+      try {
+        var ar = await sb.rpc('admin_pilots_status');
+        if (!ar.error && Array.isArray(ar.data)) {
+          AV = new Map(ar.data.map(function (x) { return [x.user_id, x]; }));
+          availNow = { available: ar.data.filter(function (x) { return x.available; }).length };
+        }
+      } catch (e) { }
+      if (!availNow) { try { var ar2 = await sb.rpc('admin_available_pilots'); if (!ar2.error && ar2.data) availNow = ar2.data; } catch (e) { } }
       var stats = [
-        [clients.length, 'Clientes'], [trs.length, 'Pilotos'], [onCount, 'Disponibles ahora'], [offCountAvailability, 'No disponibles'],
-        [trs.filter(function (p) { return p.account_status === 'pending'; }).length, 'Pilotos por aprobar'],
-        [su.filter(function (s) { return s.status === 'pending'; }).length, 'Pagos pendientes'],
-        [Object.keys(actSub).length, 'Suscripciones vigentes'],
-        [money(monthIncome), 'Ingresos del mes'],
-        [sv.filter(function (s) { return s.status === 'accepted' || s.status === 'in_progress'; }).length, 'Servicios en curso'],
-        [sv.length, 'Servicios (total)'], [co.filter(function (c) { return c.status !== 'resolved'; }).length, 'Reclamos abiertos']
+        [clients.length, 'Clientes'],
+        [trs.filter(function (p) { return p.account_status === 'active'; }).length, 'Pilotos'],
+        [availNow ? availNow.available : '—', 'Disponibles'],
+        [su.filter(function (s) { return s.status === 'pending'; }).length, 'Suscripciones'],
+        [money(monthIncome), 'Ingreso del mes'],
+        [co.filter(function (c) { return c.status !== 'resolved'; }).length, 'Reclamos'],
+        [sv.filter(function (s) { return s.status === 'requested'; }).length, 'Nuevas solicitudes'],
+        [sv.filter(function (s) { return s.status === 'accepted' || s.status === 'in_progress'; }).length, 'En curso'],
+        [sv.length, 'Servicios total']
       ];
-      $('#stats').innerHTML = stats.map(function (s) { return '<div class="stat"><b>' + s[0] + '</b><span>' + s[1] + '</span></div>'; }).join('');
+      $('#stats').innerHTML = stats.filter(Boolean).map(function (s) { return '<div class="stat"><b>' + s[0] + '</b><span>' + s[1] + '</span></div>'; }).join('');
 
+      /* --- requiere atención + contadores en el menú --- */
+      var pendTr = trs.filter(function (p) { return p.account_status === 'pending'; }).length;
+      var pendPay = su.filter(function (s) { return s.status === 'pending'; }).length;
+      var openCo = co.filter(function (c) { return c.status !== 'resolved'; }).length;
+      var badge = function (href, base, n) {
+        var a = document.querySelector('.admin-jump a[href="' + href + '"]');
+        if (a) a.textContent = base + (n ? ' (' + n + ')' : '');
+      };
+      badge('#sec-transportistas', 'Pilotos', pendTr); badge('#sec-pagos', 'Pagos', pendPay);
+      badge('#sec-reclamos', 'Reclamos', openCo);
+      if (AV) badge('#sec-disponibles', 'Disponibles', availNow.available);
+
+      var hmL = function (d) { return new Date(d).toLocaleTimeString('en-US', { timeZone: 'America/Lima', hour: 'numeric', minute: '2-digit', hour12: true }); };
+      function schedTxt(a) {
+        return a && a.sched_start && a.sched_end && new Date(a.sched_end) > Date.now() ? '<small>Horario: ' + hmL(a.sched_start) + ' a ' + hmL(a.sched_end) + '</small>' : '';
+      }
+      function sinceTxt(a) {
+        if (!a || !a.since) return '';
+        var m = Math.max(0, Math.round((Date.now() - new Date(a.since).getTime()) / 6e4));
+        var t = m < 60 ? m + ' min' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min' : Math.floor(m / 1440) + ' d ' + Math.floor(m % 1440 / 60) + ' h';
+        return '<small>Disponible desde hace ' + t + '</small>';
+      }
+      function avTag(p) {
+        if (!AV || p.role !== 'transporter' || p.account_status !== 'active') return '';
+        var a = AV.get(p.id); if (!a) return '';
+        return '<small>' + (a.available ? '<span class="av-on">Disponible</span>' : '<span class="av-off">No disponible</span>') + '</small>' + schedTxt(a);
+      }
       function userRow(p) {
         var t = T.get(p.id), btns = '', sbtns = '';
         var b = function (label, v, cls) { return '<button class="btn ' + (cls || '') + ' small" data-a="status" data-id="' + p.id + '" data-v="' + v + '">' + label + '</button>'; };
@@ -816,11 +1043,14 @@
           sbtns += '<button class="btn ghost small" data-a="adjust" data-id="' + p.id + '">± Días</button>' +
             '<button class="btn danger small" data-a="revoke" data-id="' + p.id + '" data-n="' + esc(p.full_name) + '">Quitar</button>';
         }
-        return '<div class="admin-row"><div class="row"><div>' +
-          (t && t.photo_path ? '<img class="avatar" alt="Foto de ' + esc(p.full_name) + '" title="Toca para ver la foto" data-zoom="' + esc(photoUrl(t.photo_path)) + '" data-caption="' + esc(p.full_name) + '" src="' + esc(photoUrl(t.photo_path)) + '" style="width:56px;height:56px;cursor:zoom-in"><br>' : '') +
-          '<b>' + esc(p.full_name) + '</b><small>' + esc(p.email) + ' · Cel ' + esc(p.phone) + ' · DNI ' + esc(p.dni) + ' · ' + esc(p.age) + ' años · ' + fdate(p.created_at) + '</small>' +
-          (t ? '<small>Moto: ' + esc(t.motorcycle) + ' · ' + esc(t.motorcycle_color) + ' · Placa ' + esc(t.plate) + ' · ' + esc((t.service_types || []).join(', ')) + '</small>' : '') +
-          '</div><span class="pill">' + (SL[p.account_status] || esc(p.account_status)) + '</span></div>' +
+        var ph = t && t.photo_path ? '<img class="avatar" alt="Foto de ' + esc(p.full_name) + '" title="Toca para ver la foto" data-zoom="' + esc(photoUrl(t.photo_path)) + '" data-caption="' + esc(p.full_name) + '" src="' + esc(photoUrl(t.photo_path)) + '" style="cursor:zoom-in">' : '';
+        return '<div class="admin-row"><div class="urow">' + ph +
+          '<div class="nm"><b>' + esc(p.full_name) + '</b></div><span class="pill">' + (SL[p.account_status] || esc(p.account_status)) + '</span></div>' +
+          avTag(p) + (p.role === 'transporter' ? ratingTxt(p.id) : '') +
+          '<small>Cel ' + esc(p.phone) + ' · DNI ' + esc(p.dni) + ' · ' + esc(p.age) + ' años</small>' +
+          '<small>' + esc(p.email) + '</small>' +
+          (t ? '<small>' + esc(t.motorcycle) + ' · ' + esc(t.motorcycle_color) + ' · Placa ' + esc(t.plate) + '</small><small>' + esc((t.service_types || []).join(', ')) + '</small>' : '') +
+          '<small>Registrado ' + fdate(p.created_at) + '</small>' +
           (p.role === 'transporter' ? '<small>' + subTxt + '</small>' : '') +
           '<div class="actions">' + btns + '</div>' +
           (sbtns ? '<div class="actions">' + sbtns + '</div>' : '') + '</div>';
@@ -828,7 +1058,8 @@
       var empty = '<div class="empty">Sin registros.</div>';
       var rank = function (p) { return p.account_status === 'pending' || pendSub[p.id] ? 0 : 1; };
       clients = clients.slice().sort(function (a, b) { return rank(a) - rank(b); });
-      trs = trs.slice().sort(function (a, b) { return rank(a) - rank(b); });
+      var avR = function (p) { var a = AV && AV.get(p.id); return a && a.available ? 0 : 1; };
+      trs = trs.slice().sort(function (a, b) { return rank(a) - rank(b) || avR(a) - avR(b); });
       function renderUsers() {
         var q = norm((($('#adminSearch') || {}).value || '').trim());
         var ok = function (p) {
@@ -843,13 +1074,34 @@
         };
         show(clients, '#adminClients', '#cnt-clients');
         show(trs, '#adminTransporters', '#cnt-trs');
+        var avEl = $('#adminAvail');
+        if (avEl) {
+          var avl = AV ? trs.filter(function (p) { var a = AV.get(p.id); return a && a.available; }) : [];
+          avl.sort(function (x, y) { return new Date(AV.get(x.id).since || 0) - new Date(AV.get(y.id).since || 0); });
+          var avs = avl.filter(ok);
+          avEl.innerHTML = !AV ? '<div class="empty">Falta ejecutar 06_admin_disponibles.sql en Supabase.</div>' :
+            avs.length ? avs.map(function (p) {
+              var t = T.get(p.id), a = AV.get(p.id);
+              var ph = t && t.photo_path ? '<img class="avatar" alt="Foto de ' + esc(p.full_name) + '" data-zoom="' + esc(photoUrl(t.photo_path)) + '" data-caption="' + esc(p.full_name) + '" src="' + esc(photoUrl(t.photo_path)) + '" style="cursor:zoom-in">' : '';
+              return '<div class="admin-row"><div class="urow">' + ph + '<div class="nm"><b>' + esc(p.full_name) + '</b></div></div>' +
+                '<small><span class="av-on">Disponible</span></small>' + sinceTxt(a) + schedTxt(a) + ratingTxt(p.id) +
+                '<small>Cel ' + esc(p.phone) + '</small>' +
+                (t ? '<small>' + esc(t.motorcycle) + ' · ' + esc(t.motorcycle_color) + ' · Placa ' + esc(t.plate) + '</small>' : '') +
+                '<div class="actions">' + waLink(p.phone) +
+                '<button class="btn danger small" data-a="unavail" data-id="' + p.id + '" data-n="' + esc(p.full_name) + '">Poner no disponible</button></div></div>';
+            }).join('') : '<div class="empty">No hay pilotos disponibles ahora.</div>';
+          var cd = $('#cnt-disp'); if (cd) cd.textContent = AV ? '(' + avl.length + ')' : '';
+        }
       }
       view.renderUsers = renderUsers;
       renderUsers();
 
       var SS = { pending: 'En revisión', active: 'Activa', rejected: 'Rechazada' };
       var ordered = su.slice().sort(function (a, b) { return (b.status === 'pending') - (a.status === 'pending'); });
-      $('#adminSubscriptions').innerHTML = ordered.length ? ordered.map(function (s) {
+      function renderSubs() {
+      var q3 = norm((($('#adminSearch') || {}).value || '').trim());
+      var ordered2 = q3 ? ordered.filter(function (s) { return norm(nm(s.user_id)).indexOf(q3) >= 0; }) : ordered;
+      $('#adminSubscriptions').innerHTML = ordered2.length ? ordered2.map(function (s) {
         var u = U.get(s.user_id);
         return '<div class="admin-row"><div class="row"><div><b>' + nm(s.user_id) + '</b> <small>(' + (u && u.role === 'client' ? 'cliente' : 'piloto') + ')</small>' +
           '<small>Plan solicitado: <b>' + planName(s.plan) + '</b> · ' + money(s.amount) + ' · ' + s.days + ' días</small>' +
@@ -858,11 +1110,16 @@
           (s.status === 'pending' ? '<div class="actions"><button class="btn small" data-a="sub" data-id="' + s.id + '" data-v="1">Aprobar ' + planName(s.plan) + ' ' + money(s.amount) + '</button>' +
             '<button class="btn danger small" data-a="sub" data-id="' + s.id + '" data-v="0">Rechazar</button>' + waLink(u && u.phone) + '</div>' : '') + '</div>';
       }).join('') : empty;
+      }
+      view.renderSubs = renderSubs;
+      renderSubs();
 
       var activeTr = trs.filter(function (p) { return p.account_status === 'active'; });
       function renderServices() {
         var fl = ($('#svFilter') || {}).value || '';
+        var q2 = norm((($('#adminSearch') || {}).value || '').trim());
         var list = fl ? sv.filter(function (s) { return s.status === fl; }) : sv;
+        if (q2) list = list.filter(function (s) { return norm([s.origin, s.destination, nm(s.client_id), nm(s.transporter_id), s.id].join(' ')).indexOf(q2) >= 0; });
         $('#adminServices').innerHTML = list.length ? list.map(function (s) {
           var acts = '';
           var sb2 = function (label, v, cls) { return '<button class="btn ' + (cls || '') + ' small" data-a="svc" data-id="' + s.id + '" data-v="' + v + '">' + label + '</button>'; };
@@ -878,7 +1135,7 @@
           }
           return '<div class="admin-row"><div class="row"><div><b>' + TYPE[s.service_type] + '</b> · ' + esc(s.origin) + ' → ' + esc(s.destination) +
             '<small>Cliente: ' + nm(s.client_id) + ' · Piloto: ' + nm(s.transporter_id) + ' · ' + money(s.final_price || s.proposed_price) +
-            ' · ' + esc(s.payment_method) + ' · ⏰ ' + whenText(s) + (s.status === 'requested' ? ' · Ofertas: ' + (offCount[s.id] || 0) : '') + ' · ' + fdate(s.created_at) +
+            ' · ' + esc(s.payment_method) + (s.status === 'completed' ? ' · ' + (svRating[s.id] ? starsTxt(svRating[s.id]) : 'Sin calificar') : '') + ' · ⏰ ' + whenText(s) + (s.status === 'requested' ? ' · Ofertas: ' + (offCount[s.id] || 0) : '') + ' · ' + fdate(s.created_at) +
             '</small><small>ID: ' + s.id + '</small></div><span class="pill">' + ST[s.status] + '</span></div>' +
             (acts ? '<div class="actions">' + acts + '</div>' : '') + assign + '</div>';
         }).join('') : empty;
@@ -901,7 +1158,7 @@
         subscription_rejected: 'Pago rechazado', complaint_status: 'Estado de reclamo',
         subscription_granted: 'Suscripción activada por admin', subscription_adjusted: 'Días de suscripción ajustados',
         subscription_revoked: 'Suscripción retirada', service_status: 'Estado de servicio cambiado',
-        service_assigned: 'Servicio asignado', profile_edited: 'Datos de usuario editados', account_deleted: 'Cuenta eliminada' };
+        service_assigned: 'Servicio asignado', profile_edited: 'Datos de usuario editados', account_deleted: 'Cuenta eliminada', pilot_unavailable: 'Piloto puesto como no disponible' };
       var auEl = $('#adminAudit');
       if (auEl) auEl.innerHTML = au.length ? au.map(function (a) {
         var d = a.detail || {}, tgt = a.action === 'account_deleted' ? esc((d.name || '—') + (d.email ? ' (' + d.email + ')' : '')) : a.target_type === 'user' ? nm(a.target_id) : (d.user_id ? nm(d.user_id) : String(a.target_id || '').slice(0, 8));
@@ -917,7 +1174,7 @@
     }
 
     var sInp = $('#adminSearch'), fSel = $('#svFilter'), rBtn = $('#adminRefresh');
-    if (sInp) sInp.addEventListener('input', function () { if (view.renderUsers) view.renderUsers(); });
+    if (sInp) sInp.addEventListener('input', function () { if (view.renderUsers) view.renderUsers(); if (view.renderServices) view.renderServices(); if (view.renderSubs) view.renderSubs(); });
     if (fSel) fSel.addEventListener('change', function () { if (view.renderServices) view.renderServices(); });
     if (rBtn) rBtn.addEventListener('click', async function () {
       rBtn.disabled = true;
@@ -934,6 +1191,7 @@
       if (a === 'grant' && !confirm('¿Activar el plan ' + b.dataset.l + ' (' + money(Number(b.dataset.p)) + ') a ' + b.dataset.n + '? Se registra como pago recibido y se suma a la suscripción vigente.')) return;
       if (a === 'revoke' && !confirm('¿Quitar la suscripción vigente a ' + b.dataset.n + '?')) return;
       if (a === 'svc' && v === 'cancelled' && !confirm('¿Cancelar este servicio?')) return;
+      if (a === 'unavail' && !confirm('¿Poner a ' + b.dataset.n + ' como NO DISPONIBLE? Dejará de recibir solicitudes y se le avisará. Podrá volver a pulsar Disponible cuando quiera.')) return;
       if (a === 'adjust') {
         var dd = prompt('¿Cuántos días sumar o restar a la suscripción? (ej. 7 o -3)');
         if (dd === null) return;
@@ -966,6 +1224,7 @@
         else if (a === 'grant') await rpc('admin_activate_subscription', { p_user: id, p_plan: v });
         else if (a === 'adjust') await rpc('admin_adjust_subscription', { p_user: id, p_days: extra });
         else if (a === 'revoke') await rpc('admin_revoke_subscription', { p_user: id });
+        else if (a === 'unavail') await rpc('admin_set_pilot_unavailable', { p_user: id });
         else if (a === 'svc') await rpc('admin_set_service_status', { p_id: id, p_status: v });
         else if (a === 'assign') await rpc('admin_assign_service', { p_id: id, p_transporter: extra });
         else if (a === 'edit') await rpc('admin_update_profile', { p_user: id, p_full_name: extra.n, p_phone: extra.p });
@@ -975,8 +1234,35 @@
       } catch (err) { notice(friendly(err), true); b.disabled = false; }
     });
 
-    try { sb.channel('admin-live').on('postgres_changes', {event:'*',schema:'public',table:'transporter_availability'}, function(){load().catch(function(e){console.warn(e);});}).on('postgres_changes',{event:'*',schema:'public',table:'services'},function(){load().catch(function(e){console.warn(e);});}).subscribe(); } catch(liveErr) { console.warn(liveErr); }
+    /* pestañas: se muestra una sección a la vez */
+    var tabLinks = $$('.admin-jump a');
+    function showTab(id) {
+      if (!$('#tab-' + id)) id = 'sec-transportistas';
+      $$('.tabsec').forEach(function (el) { el.classList.toggle('on', el.id === 'tab-' + id); });
+      tabLinks.forEach(function (a) { a.classList.toggle('on', a.getAttribute('href') === '#' + id); });
+      try { sessionStorage.setItem('adminTab', id); } catch (e) { }
+    }
+    tabLinks.forEach(function (a) {
+      a.addEventListener('click', function (e) { e.preventDefault(); showTab(a.getAttribute('href').slice(1)); });
+    });
+    var firstTab = 'sec-transportistas';
+    try { firstTab = sessionStorage.getItem('adminTab') || firstTab; } catch (e) { }
+    showTab(firstTab);
+
     await load();
+
+    // actualización automática: al instante por Realtime y cada 60 s como respaldo
+    var autoBusy = false;
+    async function autoLoad() {
+      if (autoBusy || document.hidden) return;
+      var ae = document.activeElement;
+      if (ae && /^(SELECT|TEXTAREA)$/.test(ae.tagName)) return;
+      autoBusy = true;
+      try { await load(); } catch (e) { console.warn(e); }
+      autoBusy = false;
+    }
+    live(['profiles', 'transporter_profiles', 'subscriptions', 'services', 'offers', 'complaints'], autoLoad);
+    setInterval(autoLoad, 60000);
   }
 
   /* ---------- arranque ---------- */
